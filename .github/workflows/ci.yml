@@ -1,0 +1,92 @@
+
+# Nom affiché dans l'onglet Actions de GitHub
+name: CI churn
+
+# Déclenchement du workflow :
+# - À chaque push sur develop ou sur une branche de TP
+# - À chaque pull request vers develop
+on:
+  push:
+    branches: ["develop", "tp*"]
+  pull_request:
+    branches: ["develop"]
+
+jobs:
+  # ----- Job 1 : entraîner le modèle et lancer les tests -----
+  tests:
+    # Runner : machine Linux fournie par GitHub,
+    # détruite à la fin du job
+    runs-on: ubuntu-latest
+
+    steps:
+      # Récupérer le code du dépôt sur le runner
+      - uses: actions/checkout@v4
+
+      # Installer Python 3.11 (même version que dans notre Dockerfile)
+      # et mettre pip en cache
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Installer les bibliothèques
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Entraîner le modèle
+        run: python entrainer_ci.py
+
+      - name: Lancer les tests
+        run: pytest test_ci.py -v
+
+      # Le dossier model/ n'est pas suivi par Git :
+      # on le conserve comme artefact pour le job suivant
+      - name: Conserver le modèle
+        uses: actions/upload-artifact@v4
+        with:
+          name: modele
+          path: model/
+
+  # ----- Job 2 : construire l'image Docker et la publier depuis develop -----
+  image:
+    # needs : ce job ne démarre que si le job « tests » réussit
+    needs: tests
+    runs-on: ubuntu-latest
+
+    # Droits accordés au jeton automatique :
+    # lire le code et écrire dans GHCR
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Récupérer le modèle produit par le job « tests »
+      - uses: actions/download-artifact@v4
+        with:
+          name: modele
+          path: model
+
+      # Nom de l'image : ghcr.io/<compte en minuscules>/churn-api
+      - name: Calculer le nom de l'image
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "IMAGE=ghcr.io/$OWNER/churn-api" >> "$GITHUB_ENV"
+
+      - name: Construire l'image
+        run: docker build -t $IMAGE:latest -t $IMAGE:${{ github.sha }} .
+
+      # Les deux étapes suivantes s'exécutent uniquement sur la branche develop
+      - name: Se connecter à GHCR
+        if: github.ref == 'refs/heads/develop'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publier l'image
+        if: github.ref == 'refs/heads/develop'
+        run: |
+          docker push $IMAGE:latest
+          docker push $IMAGE:${{ github.sha }}
